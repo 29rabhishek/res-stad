@@ -39,6 +39,8 @@ import torch
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from anchors.baselines import SplineBaseline, nearest_electrode
+from anchors.idw_pos import idw
 from dataset.pt_joint_data import JointBatchSampler, JointPTDataset
 from diffusion.stad_joint import JointSTAD
 from losses.mfe_profile_loss import MFEProfileLoss
@@ -57,6 +59,13 @@ def loaders(a, split, ratios, shuffle=None):
     ds = JointPTDataset(a.pt_root, split, a.datasets, ratios=ratios, seed=a.seed)
     sm = JointBatchSampler(ds, a.batch_size, alpha=a.alpha, seed=a.seed, shuffle=shuffle)
     return ds, DataLoader(ds, batch_sampler=sm, num_workers=0)
+
+
+def val_loaders(a, split, ratios):
+    """One dataset load, one deterministic loader per ratio -> {ratio: DataLoader}."""
+    ds = JointPTDataset(a.pt_root, split, a.datasets, ratios=tuple(ratios), seed=a.seed)
+    return {r: DataLoader(ds, batch_sampler=JointBatchSampler(ds, a.batch_size, alpha=a.alpha, seed=a.seed,
+                                                              shuffle=False, ratio=r), num_workers=0) for r in ratios}
 
 
 def autocast(dev):
@@ -79,13 +88,21 @@ def pcc(p, t, w):
     return (r * w).sum() / w.sum().clamp_min(1), w.sum()
 
 
-def score(pred, b):
-    """-> (pcc_sum, nmse_sum, n_channels) over unobserved, recorded channels."""
-    w = b["valid"].clone()
-    w.scatter_(1, b["lr_idx"], 0.0)
+def score(pred, b, w=None):
+    """-> (pcc_sum, nmse_sum, n_channels, psnr_sum) over the UNOBSERVED, RECORDED channels (or over the channels w marks).
+    Every metric is computed per channel and window (T samples) and summed over (window, channel) pairs, so dividing
+    by n_channels gives a micro-average:
+      PCC   Pearson correlation over time
+      NMSE  sum((pred-true)^2) / sum(true^2)
+      PSNR  10 log10(peak^2 / MSE) in dB, peak = max|true| of that channel in that window"""
+    if w is None:
+        w = b["valid"].clone()
+        w.scatter_(1, b["lr_idx"], 0.0)
     r, n = pcc(pred, b["sr"], w)
     e = ((pred - b["sr"]) ** 2).sum(-1) / (b["sr"] ** 2).sum(-1).clamp_min(1e-8)
-    return r * n, (e * w).sum(), n
+    mse = ((pred - b["sr"]) ** 2).mean(-1).clamp_min(1e-12)
+    psnr = 10 * torch.log10(b["sr"].abs().amax(-1).pow(2).clamp_min(1e-12) / mse)
+    return r * n, (e * w).sum(), n, (psnr * w).sum()
 
 
 def pcc_loss(pred, tgt, w):
@@ -381,10 +398,12 @@ def measure_scale(model, dl, dev, n=8):
 
 
 @torch.no_grad()
-def evaluate(model, dl, dev, a, cap=0):
-    """Per-dataset PCC / NMSE of the model and of the IDW anchor on unobserved recorded channels.
-    cap = batches per dataset (0 = all).  Sampling noise is seeded, so repeated calls agree."""
+def evaluate(model, dl, dev, a, cap=0, baselines=("idw",), steps=None):
+    """Per-dataset PCC / NMSE of the model and of classical baselines on unobserved, recorded channels.
+    baselines: any of 'idw', 'nearest', 'spline'.  cap = batches per dataset (0 = all).
+    Sampling noise is seeded, so repeated calls agree."""
     model.eval()
+    spline = SplineBaseline() if "spline" in baselines else None
     acc, cnt = {}, {}
     names = dl.dataset.datasets
     with seeded(dev, a.val_seed):
@@ -396,27 +415,68 @@ def evaluate(model, dl, dev, a, cap=0):
                 continue
             cnt[d] = cnt.get(d, 0) + 1
             b = to_dev(b, dev)
-            pred = model.sample(b, a.steps, oneshot_t=a.oneshot_t, n_samples=a.n_samples)
-            s = score(pred, b); s0 = score(model.anchor(b), b)
-            r = acc.setdefault(d, np.zeros(5))
-            r += [s[0].item(), s[1].item(), s0[0].item(), s0[1].item(), s[2].item()]
-    return {d: dict(pcc=r[0] / r[4], nmse=r[1] / r[4], idw_pcc=r[2] / r[4], idw_nmse=r[3] / r[4],
-                    gain=r[0] / r[4] - r[2] / r[4], batches=cnt[d]) for d, r in acc.items()}
+            preds = {"model": model.sample(b, steps or a.steps, oneshot_t=a.oneshot_t, n_samples=a.n_samples)}
+            if "idw" in baselines:
+                preds["idw"] = model.anchor(b)
+            if "nearest" in baselines:
+                preds["nearest"] = nearest_electrode(b["lr"], b["lr_pos"], b["pos"])
+            if spline is not None:
+                preds["spline"] = spline(b)
+            r = acc.setdefault(d, {})
+            for name, pred in preds.items():
+                sc = score(pred, b)
+                r.setdefault(name, np.zeros(4)).__iadd__([sc[0].item(), sc[1].item(), sc[2].item(), sc[3].item()])
+    out = {}
+    for d, r in acc.items():
+        n = r["model"][2]
+        e = dict(pcc=r["model"][0] / n, nmse=r["model"][1] / n, psnr=r["model"][3] / n, batches=cnt[d])
+        for name in r:
+            if name != "model":
+                e[f"{name}_pcc"], e[f"{name}_nmse"] = r[name][0] / r[name][2], r[name][1] / r[name][2]
+                e[f"{name}_psnr"] = r[name][3] / r[name][2]
+        if "idw" in r:
+            e["gain"] = e["pcc"] - e["idw_pcc"]
+        e["gain_vs_best_baseline"] = e["pcc"] - max(e[f"{k}_pcc"] for k in r if k != "model")
+        out[d] = e
+    return out
 
 
-def stad_validate(model, vl, dev, a):
+def print_eval_table(res):
+    """res: {ratio: {dataset: metrics}} -> readable table, one block per ratio and dataset."""
+    for ratio, per_ds in res.items():
+        for d, e in per_ds.items():
+            print(f"\n{ratio}  {d}   ({e['batches']} batches)")
+            print(f"  {'method':>9}  {'PCC_miss':>9}  {'NMSE':>7}  {'PSNR(dB)':>8}")
+            rows = [("model", e["pcc"], e["nmse"], e["psnr"])] + [
+                (k[:-4], e[k], e[k[:-4] + "_nmse"], e[k[:-4] + "_psnr"]) for k in e if k.endswith("_pcc") and k != "pcc"]
+            for name, pc, nm, ps in sorted(rows, key=lambda r: -r[1]):
+                print(f"  {name:>9}  {pc:9.4f}  {nm:7.4f}  {ps:8.2f}")
+            print(f"  gain over best baseline: {e['gain_vs_best_baseline']:+.4f}")
+
+
+def stad_validate(model, vls, dev, a):
+    """vls: {ratio: val loader}.  Scores every training ratio (so best.pt is not chosen on one of them) with a
+    short DDIM chain (--val_steps) and averages over ratios and datasets."""
     cap = a.val_batches if a.val_batches is not None else (a.max_eval_batches or 25)
-    res = evaluate(model, vl, dev, a, cap)
-    metrics = {}
-    for d, r in res.items():
-        metrics.update({f"pcc/{d}": r["pcc"], f"idw_pcc/{d}": r["idw_pcc"], f"gain/{d}": r["gain"],
-                        f"nmse/{d}": r["nmse"], f"idw_nmse/{d}": r["idw_nmse"]})
-    metrics["pcc_mean"] = float(np.mean([r["pcc"] for r in res.values()]))
-    metrics["idw_pcc_mean"] = float(np.mean([r["idw_pcc"] for r in res.values()]))
+    metrics, parts = {}, []
+    for r, vl in vls.items():
+        res = evaluate(model, vl, dev, a, cap, steps=a.val_steps)
+        for d, e in res.items():
+            metrics.update({f"x{r}/pcc/{d}": e["pcc"], f"x{r}/idw_pcc/{d}": e["idw_pcc"], f"x{r}/gain/{d}": e["gain"],
+                            f"x{r}/nmse/{d}": e["nmse"], f"x{r}/idw_nmse/{d}": e["idw_nmse"],
+                            f"x{r}/psnr/{d}": e["psnr"], f"x{r}/idw_psnr/{d}": e["idw_psnr"]})
+        metrics[f"x{r}/pcc_mean"] = float(np.mean([e["pcc"] for e in res.values()]))
+        metrics[f"x{r}/idw_pcc_mean"] = float(np.mean([e["idw_pcc"] for e in res.values()]))
+        metrics[f"x{r}/gain_mean"] = metrics[f"x{r}/pcc_mean"] - metrics[f"x{r}/idw_pcc_mean"]
+        parts.append(f"x{r} {metrics[f'x{r}/pcc_mean']:.3f} vs idw {metrics[f'x{r}/idw_pcc_mean']:.3f} "
+                     f"({metrics[f'x{r}/gain_mean']:+.3f})")
+    ratios = list(vls)
+    metrics["pcc_mean"] = float(np.mean([metrics[f"x{r}/pcc_mean"] for r in ratios]))
+    metrics["idw_pcc_mean"] = float(np.mean([metrics[f"x{r}/idw_pcc_mean"] for r in ratios]))
     metrics["gain_mean"] = metrics["pcc_mean"] - metrics["idw_pcc_mean"]
     return dict(sel=metrics["pcc_mean"], higher=True, metrics=metrics,
-                text=f"pcc {metrics['pcc_mean']:.4f} (idw {metrics['idw_pcc_mean']:.4f}, gain {metrics['gain_mean']:+.4f}) [" +
-                     "; ".join(f"{d} {r['pcc']:.3f} vs idw {r['idw_pcc']:.3f}" for d, r in res.items()) + "]")
+                text=f"pcc {metrics['pcc_mean']:.4f} (idw {metrics['idw_pcc_mean']:.4f}, gain {metrics['gain_mean']:+.4f}) ["
+                     + "; ".join(parts) + "]")
 
 
 def run_stad(a, dev):
@@ -437,7 +497,7 @@ def run_stad(a, dev):
         mae = build_mae(a); mae.load_state_dict(mck["model"])
     model = JointSTAD(mae, a.patch, a.dim, a.stc_layers, a.den_layers, a.heads, harmonics=a.harmonics).to(dev)
     ds, tl = loaders(a, "train", a.ratios)
-    _, vl = loaders(a, "val", (a.ratios[0],), shuffle=False)
+    vls = val_loaders(a, "val", a.ratios)
     if not ck:
         if a.latent_scale == "auto":
             s = measure_scale(model, tl, dev); log.info(f"measured latent_scale = {s:.3f}")
@@ -461,8 +521,99 @@ def run_stad(a, dev):
         return dict(loss=total, eps=eps, sr=sr_l, pcc_loss=pcc_l, mfe=mfe_l, w_mfe=pred.new_tensor(w_mfe))
 
     fit(a, dev, log, "stad", out, model, model.trainable_parameters(), ds, tl, step,
-        lambda: stad_validate(model, vl, dev, a), wd=0.01, ck=ck)
+        lambda: stad_validate(model, vls, dev, a), wd=0.01, ck=ck)
     log.close()
+
+
+@torch.no_grad()
+def mae_sr_predict(m, b):
+    """The MAE used directly as a super-resolution model: encode ONLY the observed channels' tokens
+    (b['lr_idx']), decode every channel.  Not what it was trained for (it saw 50% masks), so this is the
+    'MAE alone' reference that Res-STAD has to beat."""
+    sr, pos, lr_idx = b["sr"], b["pos"], b["lr_idx"]
+    B, C, T = sr.shape
+    K = lr_idx.shape[1]
+    tok, N = m.patchify(sr)
+    keep = (lr_idx[:, :, None] * N + torch.arange(N, device=sr.device)).reshape(B, K * N)
+    hidden = torch.ones(B, C * N, device=sr.device).scatter_(1, keep, 0.0).nonzero()[:, 1].reshape(B, -1)
+    restore = torch.cat([keep, hidden], 1).argsort(1)
+    z = m._encode(tok, m._pos_tokens(pos, N, m.D, m.pos_enc), keep)
+    out = m._decode(z, m._pos_tokens(pos, N, m.Dd, m.dec_pos), restore)
+    return m.unpatchify(out, C)[..., :T]
+
+
+@torch.no_grad()
+def run_mae_eval(a, dev):
+    """Evaluate a trained MAE checkpoint (`--ckpt .../mae/best.pt`) on --split (default: val).
+    1. plain autoencoding with every token visible, scored on all recorded channels
+    2. at each --ratios: the MAE used as a super-resolution model, the classical baselines, and 'ceiling'
+       (IDW + decode(encode(true residual))): the best any diffusion model on this frozen MAE can reach."""
+    ck = torch.load(a.ckpt, map_location="cpu", weights_only=False)
+    c = ck["args"]
+    m = PosMAE(c["patch"], c["dim"], c["mae_depth"], c["heads"], latent_dim=c["latent_dim"])
+    m.load_state_dict(ck["model"]); m.to(dev).eval()
+    base = tuple(a.baselines)
+    spline = SplineBaseline() if "spline" in base else None
+    cap = a.max_eval_batches or 0
+    res = {}
+
+    def run(ratio, ceiling):
+        _, dl = loaders(a, a.split, (ratio,), shuffle=False)
+        names, cnt, acc = dl.dataset.datasets, {}, {}
+        for b in dl:
+            d = names[int(b["dataset_id"][0])]
+            if cap and cnt.get(d, 0) >= cap:
+                if all(cnt.get(x, 0) >= cap for x in names):
+                    break
+                continue
+            cnt[d] = cnt.get(d, 0) + 1
+            b = to_dev(b, dev)
+            if ceiling:
+                preds = {"model": m.decode_latent(m.encode_latent(b["sr"], b["pos"]), b["pos"], b["sr"].shape[-1])}
+                w = b["valid"]
+            else:
+                preds, w = {"model": mae_sr_predict(m, b)}, None
+                anchor = idw(b["lr"], b["lr_pos"], b["pos"])
+                # Res-STAD's decoding ceiling: encode the TRUE residual (sr - IDW), decode it, add IDW back.
+                # No diffusion model, however good, can exceed this through this frozen MAE.
+                preds["ceiling"] = anchor + m.decode_latent(m.encode_latent(b["sr"] - anchor, b["pos"]), b["pos"],
+                                                            b["sr"].shape[-1])
+                if "idw" in base:
+                    preds["idw"] = anchor
+                if "nearest" in base:
+                    preds["nearest"] = nearest_electrode(b["lr"], b["lr_pos"], b["pos"])
+                if spline is not None:
+                    preds["spline"] = spline(b)
+            r = acc.setdefault(d, {})
+            for name, pred in preds.items():
+                sc = score(pred, b, w)
+                r.setdefault(name, np.zeros(4)).__iadd__([sc[0].item(), sc[1].item(), sc[2].item(), sc[3].item()])
+        out = {}
+        for d, r in acc.items():
+            e = dict(batches=cnt[d])
+            for name, v in r.items():
+                key = "" if name == "model" else f"{name}_"
+                e[f"{key}pcc"], e[f"{key}nmse"] = v[0] / v[2], v[1] / v[2]
+                e[f"{key}psnr"] = v[3] / v[2]
+            bl = [k for k in r if k in ("idw", "nearest", "spline")]
+            if bl:
+                e["gain_vs_best_baseline"] = e["pcc"] - max(e[f"{k}_pcc"] for k in bl)
+            out[d] = e
+        return out
+
+    with seeded(dev, a.val_seed):
+        res["autoencoder_all_tokens_visible"] = run(a.ratios[0], True)
+        for r in a.ratios:
+            res[f"x{r}"] = run(r, False)
+    print(f"\nMAE {a.ckpt}  (epoch {ck.get('epoch')}), split = {a.split}")
+    print("\nautoencoder, every token visible (the ceiling STAD is bounded by), all recorded channels")
+    print(f"  {'dataset':>12}  {'PCC':>7}  {'NMSE':>7}  {'PSNR(dB)':>8}")
+    for d, e in res["autoencoder_all_tokens_visible"].items():
+        print(f"  {d:>12}  {e['pcc']:7.4f}  {e['nmse']:7.4f}  {e['psnr']:8.2f}")
+    print_eval_table({k: v for k, v in res.items() if k.startswith("x")})
+    if a.out:
+        Path(a.out).write_text(json.dumps(res, indent=1))
+        print(f"\nwrote {a.out}")
 
 
 def run_eval(a, dev):
@@ -472,20 +623,23 @@ def run_eval(a, dev):
     model = JointSTAD(mae, c["patch"], c["dim"], c["stc_layers"], c["den_layers"], c["heads"],
                       harmonics=c["harmonics"])
     model.load_state_dict(ck["model"]); model.to(dev)
-    _, dl = loaders(a, a.split, tuple(a.ratios), shuffle=False)
-    res = evaluate(model, dl, dev, a, a.max_eval_batches)
-    print(json.dumps(res, indent=1))
+    res = {}
+    for r, dl in val_loaders(a, a.split, a.ratios).items():     # one loader per ratio (a deterministic pass uses ONE ratio)
+        res[f"x{r}"] = evaluate(model, dl, dev, a, a.max_eval_batches, baselines=tuple(a.baselines))
+    print_eval_table(res)
     if a.out:
         Path(a.out).write_text(json.dumps(res, indent=1))
+        print(f"\nwrote {a.out}")
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("stage", choices=["mae", "stad", "eval"])
+    p.add_argument("stage", choices=["mae", "stad", "eval", "mae_eval"])
     p.add_argument("--pt_root", required=True)
     p.add_argument("--datasets", nargs="*", default=None)
     p.add_argument("--out", default=None)
-    p.add_argument("--mae"); p.add_argument("--ckpt"); p.add_argument("--split", default="test")
+    p.add_argument("--mae"); p.add_argument("--ckpt")
+    p.add_argument("--split", default=None, help="eval: test (default); mae_eval: val (default)")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--batch_size", type=int, default=8)
     p.add_argument("--alpha", type=float, default=0.5, help="dataset sampling ∝ n**alpha")
@@ -510,12 +664,15 @@ def main():
     p.add_argument("--n_samples", type=int, default=1)
     p.add_argument("--max_steps", type=int, default=0, help="smoke tests: batches per epoch")
     p.add_argument("--max_eval_batches", type=int, default=0, help="batches PER DATASET in `eval` (0 = all)")
+    p.add_argument("--baselines", nargs="+", default=["nearest", "idw", "spline"], choices=["nearest", "idw", "spline"],
+                   help="classical baselines scored next to the model in `eval` (training validation always uses idw only)")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     g = p.add_argument_group("schedule, validation, logging, resume")
     g.add_argument("--sched", choices=["cosine", "const"], default="cosine")
     g.add_argument("--warmup_steps", type=int, default=500)
     g.add_argument("--min_lr_ratio", type=float, default=0.1, help="cosine floor as a fraction of --lr")
     g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--val_steps", type=int, default=10, help="DDIM steps for STAD validation during training (eval uses --steps)")
     g.add_argument("--val_seed", type=int, default=1234, help="fixed masks / sampling noise for validation")
     g.add_argument("--val_batches", type=int, default=None,
                    help="validation batches PER DATASET during training (default: all for mae, 25 for stad)")
@@ -531,8 +688,10 @@ def main():
         p.error(f"{a.stage} needs --out")
     if a.stage == "mae" and a.val_batches is None:
         a.val_batches = 0
+    if a.split is None:
+        a.split = "val" if a.stage == "mae_eval" else "test"
     dev = torch.device(a.device)
-    {"mae": run_mae, "stad": run_stad, "eval": run_eval}[a.stage](a, dev)
+    {"mae": run_mae, "stad": run_stad, "eval": run_eval, "mae_eval": run_mae_eval}[a.stage](a, dev)
 
 
 if __name__ == "__main__":

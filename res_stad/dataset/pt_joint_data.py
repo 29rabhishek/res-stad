@@ -95,8 +95,9 @@ class JointBatchSampler(Sampler):
     One epoch = len(dataset) // batch_size batches.  The observed ratio is drawn
     per batch so every item in it has the same K."""
 
-    def __init__(self, ds, batch_size, alpha=0.5, seed=0, shuffle=None):
+    def __init__(self, ds, batch_size, alpha=0.5, seed=0, shuffle=None, ratio=None):
         self.ds, self.bs = ds, batch_size
+        self.det_ratio = ratio or ds.ratios[0]        # ratio used by the deterministic (non-shuffled) pass
         self.rng = random.Random(seed)
         self.shuffle = ds.train if shuffle is None else shuffle
         n = np.array([len(ds.by_dataset[d]) for d in ds.datasets], float)
@@ -117,4 +118,4 @@ class JointBatchSampler(Sampler):
             for d in self.ds.datasets:
                 ids = self.ds.by_dataset[d]
                 for s in range(0, len(ids), self.bs):
-                    yield [(i, self.ds.ratios[0]) for i in ids[s:s + self.bs]]
+                    yield [(i, self.det_ratio) for i in ids[s:s + self.bs]]
