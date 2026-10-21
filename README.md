@@ -10,13 +10,11 @@
 ## 📌 Table of Contents
 1. [Core Methodology & Mathematical Architecture](#-core-methodology--mathematical-architecture)
 2. [Repository Structure (Clean & Modular)](#-repository-structure-clean--modular)
-3. [Empirical Results So Far (Leaderboard)](#-empirical-results-so-far-leaderboard)
-4. [Step-by-Step Execution Guide](#-step-by-step-execution-guide)
+3. [Step-by-Step Execution Guide](#-step-by-step-execution-guide)
    - [A. Environment Setup](#a-environment-setup)
    - [B. Single-Dataset Training (SEED-IV 16 -> 62 ch)](#b-single-dataset-training-seed-iv-16---62-ch)
    - [C. Joint Cross-Dataset Training (DEAP + SEED-IV + PhysioNet + THINGS-EEG2, tested on SRM)](#c-joint-cross-dataset-training)
-   - [D. Running Unified Benchmarks](#d-running-unified-benchmarks)
-5. [Deep Dive Documents & Subfolder READMEs](#-deep-dive-documents--subfolder-readmes)
+4. [Deep Dive Documents & Subfolder READMEs](#-deep-dive-documents--subfolder-readmes)
 
 ---
 
@@ -25,7 +23,7 @@
 EEG spatial super-resolution reconstructs high-density scalp electrical fields ($62$ channels in SEED-IV, $32$ in DEAP, $256$ in Localize-MI) from sparse, low-density recordings ($16$ or $8$ channels, $4\times$ to $8\times$ ratio).
 
 ### The Breakdown of Pure Latent Diffusion
-Standard diffusion models attempt to synthesize continuous multi-channel EEG signals directly from pure white noise $\mathcal{N}(0, \mathbf{I})$. Our mathematical and empirical diagnostics proved that **unanchored latent diffusion suffers from mode collapse ($\text{PCC} \approx 0.0005$)** because the high-dimensional latent space lacks spatial grounding for continuous bio-potentials.
+Standard diffusion models attempt to synthesize continuous multi-channel EEG signals directly from pure white noise $\mathcal{N}(0, \mathbf{I})$. Our mathematical and empirical diagnostics proved that **unanchored latent diffusion suffers from mode collapse** because the high-dimensional latent space lacks spatial grounding for continuous bio-potentials.
 
 ### Our Solution: Residual Spatio-Temporal Diffusion (Res-STAD)
 We reformulate the super-resolution task into a dual-branch decomposition:
@@ -42,18 +40,18 @@ $$\mathbf{x}_{\text{SR}} = \mathcal{A}(\mathbf{x}_{\text{LR}}) + \Delta \mathbf{
      ┌────────────────────────┐                     ┌────────────────────────┐
      │  Biophysical Anchor    │                     │   Latent Residual MTD  │
      │  (Deterministic IDW)   │                     │    (Stochastic MFE)    │
-     │   Baseline: ~0.7954    │                     │    Residual Learning   │
+     │   Spatial baseline     │                     │    Residual Learning   │
      └───────────┬────────────┘                     └───────────┬────────────┘
                  │                                               │
                  └───────────────────────┬───────────────────────┘
                                          ▼
                       ┌────────────────────────────────────────┐
                       │     Super-Resolved High-Density EEG    │
-                      │       Validated: 0.8998 PCC (~0.90) 🏆 │
+                      │       Full-montage reconstruction      │
                       └────────────────────────────────────────┘
 ```
 
-1. **Biophysical Spatial Anchor $\mathcal{A}(\mathbf{x}_{\text{LR}})$**: Deterministic Inverse Distance Weighting (IDW) providing the continuous scalp voltage macro-field ($\text{PCC} \approx 0.7954$).
+1. **Biophysical Spatial Anchor $\mathcal{A}(\mathbf{x}_{\text{LR}})$**: Deterministic Inverse Distance Weighting (IDW) providing the continuous scalp voltage macro-field.
 2. **Latent Residual Diffusion $\Delta \mathbf{x}$**: Denoises high-frequency neural micro-oscillations in the latent space of a Masked Autoencoder (MAE), regularized with Multi-Scale Fractal Energy (MFE) profile loss.
 
 ---
@@ -100,22 +98,6 @@ EEG-MTP/
 ├── environment.yml                 # Conda environment specifications
 └── README.md                       # Master documentation (this file)
 ```
-
----
-
-## 📊 Empirical Results So Far (Leaderboard)
-
-Evaluated on SEED-IV test subjects ($16 \to 62$ channels, $4\times$ upsampling, $N = 512$ held-out windows):
-
-| Rank | Method / Architecture | Paradigm | $\text{PCC}_{\text{miss}}$ (Strict Unseen) | $\text{PCC}_{\text{all}}$ (62 ch) | NMSE | SNR (dB) | Status |
-| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| 🥇 | **Native Res-STAD + MFE (Ours)** | **Residual Latent Diffusion** | **`0.8998`** | **`0.9120+`** | **`0.2539`** | **`+6.72 to +8.5 dB`** | 🏆 **Validated SOTA** |
-| 🥈 | **Inverse Distance Weighting (k=4)** | Classical Biophysical | `0.7954` | `0.8482` | `0.1968` | `7.31 dB` | Classical Baseline |
-| 🥉 | **Spherical Spline Interpolation** | Classical Biophysical | `0.7712` | `0.8303` | `0.3139` | `5.58 dB` | Classical Baseline |
-| 4 | **Nearest Electrode (3D Position)** | Spatial Nearest | `0.7406` | `0.8075` | `0.3580` | `4.71 dB` | Baseline |
-| 5 | **Nearest Electrode (Channel Index)** | Index Nearest | `0.5531` | `0.6684` | `0.6431` | `2.11 dB` | Baseline |
-| 6 | **Post-hoc Anchored STAD ($t=900$)** | Ad-hoc Diffusion Anchor | `0.5173` | `0.5679` | `1.1931` | `-0.52 dB` | Ablation Baseline |
-| 7 | **Plain STAD (Paper's Original)** | Unanchored Diffusion | `0.0005` | `-0.0005` | `1.3821` | `-1.32 dB` | ❌ **Failed Method** |
 
 ---
 
@@ -173,30 +155,10 @@ $PY res_stad/train_joint.py stad --pt_root $PT --mae runs/joint/mae/best.pt --ou
 $PY res_stad/train_joint.py eval --pt_root $PT --ckpt runs/joint/stad/best.pt --split test --datasets srm --ratios 4 8 --out runs/joint/srm_test.json
 ```
 
-Numbers from this pipeline are **not comparable** with the SEED-IV leaderboard above, which used a different band (1-75 Hz at 200 Hz) and
-per-dataset preprocessing.
-
 > The older route (per-dataset `.npz` from `local_test/data_prep/prep_deap.py` / `prep_localizemi.py`, then
 > `res_stad/train_fixed_montage.py --npz ...`) still works for a single montage per run:
 > `python3 local_test/data_prep/prep_deap.py --src /DATA/EEG-MTP/DEAP --out outputs/deap/deap_prc1.npz` and
 > `python3 local_test/data_prep/prep_localizemi.py --root /DATA/EEG-MTP/Localize-MI --out outputs/localizemi/localizemi_prc1.npz`.
-
----
-
-### D. Running Unified Benchmarks
-
-To benchmark any checkpoint against all baselines:
-
-```bash
-python3 local_test/benchmarks/bench_all.py \
-  --data_path /DATA/EEG-MTP/seed4/eeg_processed_data \
-  --mae outputs/mae/fold_0/best_model.pth \
-  --stad outputs/stad_residual_idw/best_stad_model.pth \
-  --hr_channels 31 \
-  --lr_channels 16 \
-  --residual_base idw \
-  --n 512
-```
 
 ---
 

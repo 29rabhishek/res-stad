@@ -23,7 +23,7 @@ This directory contains the active, production-ready implementation of **Res-STA
 | **`dataset/`** | `npz_sr_data.py` (universal self-describing NPZ loader), `deap_data.py` (DEAP channel/montage constants). |
 | **`evaluation/`** | `validate_mfe.py` - training-history analysis. |
 | **`utils/`** | `utils.py` - positional-embedding and tensor helpers used by the MAE. |
-| **Joint multi-dataset path** | `train_joint.py` (stages `mae` / `stad` / `eval`), `dataset/pt_joint_data.py` (loader over the shared `.pt` tree), `mae/mae_pos.py` (channel-agnostic MAE), `diffusion/stad_joint.py` + `stc_pos.py` + `pos_denoiser.py` + `pos_encoding.py` (position-based model, universal graph harmonics), `anchors/idw_pos.py` (per-batch IDW), `utils/run_logger.py` (console / `train.log` / `metrics.jsonl` / optional wandb). Data comes from `preprocessing/datasets/*_to_pt.py` (the older `preprocessing/common/to_pt.py` is the legacy NPZ converter). Invariants: `local_test/verification/verify_joint.py`. |
+| **Joint multi-dataset path** | `train_joint.py` (stages `mae` / `stad` / `eval`), `dataset/pt_joint_data.py` (loader over the shared `.pt` tree), `mae/mae_pos.py` (channel-agnostic MAE), `diffusion/stad_joint.py` + `stc_pos.py` + `pos_denoiser.py` + `pos_encoding.py` (position-based model, universal graph harmonics), `anchors/idw_pos.py` (per-batch IDW), `utils/run_logger.py` (console / `train.log` / `metrics.jsonl`). Data comes from `preprocessing/datasets/*_to_pt.py` (the older `preprocessing/common/to_pt.py` is the legacy NPZ converter). Invariants: `local_test/verification/verify_joint.py`. |
 | **`artifacts/`** | Saved histories/logs of earlier SEED-IV runs. |
 
 Imports are package-qualified (`from diffusion.stad_model import STADModel`). Put `res_stad/` on `sys.path` (running the main trainer does this automatically).
@@ -90,8 +90,7 @@ STAD reports, per dataset, PCC / NMSE of the model and of the IDW anchor and the
 MAE loss (lower) / dataset-averaged STAD PCC (higher). `--val_batches` caps validation batches per dataset (default: all for MAE, 25 for STAD).
 
 **Logs** (in `--out`): `train.log` (text), `metrics.jsonl` (kinds `train` every `--log_every` steps, `val` and `epoch` per epoch; load with
-`pandas.read_json(path, lines=True)`; `train` records also carry `steps_per_s` and `gpu_mem_gb`), `runs.jsonl` (git commit, device, full arguments of every start / restart). `--wandb PROJECT` also logs to
-wandb (needs `wandb login`; a wandb failure never stops training).
+`pandas.read_json(path, lines=True)`; `train` records also carry `steps_per_s` and `gpu_mem_gb`), `runs.jsonl` (git commit, device, full arguments of every start / restart).
 
 **Checkpoints and resume.** `best.pt` (weights + args, what `--mae` and `--ckpt` read) and `last.pt` (full training state, atomically written
 every `--ckpt_steps` steps and at each epoch end). Add `--resume` to any command line to continue from `<out>/last.pt` (a fresh run starts if
