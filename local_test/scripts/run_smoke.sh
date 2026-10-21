@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 # Use the real dataset when SEED4_BASE_DIR points at one; otherwise fall back
-# to the synthetic files under local_test/data.
+# to the subset copied by fetch_subset.sh under local_test/data.
 DATA="${SEED4_BASE_DIR:-$ROOT/local_test/data/seed4}"
 export PYTHONPATH="$ROOT/res_stad:${PYTHONPATH:-}"
 
@@ -20,9 +20,7 @@ if [ ! -d "$DATA/eeg_raw_data" ]; then
   echo
   echo "Or work with a local copy -- fetch a subset from the server:"
   echo "    ./local_test/scripts/fetch_subset.sh user@172.18.40.xx"
-  echo "or generate synthetic files:"
-  echo "    python3 local_test/data_prep/make_fake_seed4.py --subjects 2 --trials 3 --seconds 120"
-  exit 1
+    exit 1
 fi
 
 echo "=== 1/4  sample rate ==="
@@ -30,7 +28,7 @@ SEED4_BASE_DIR="$DATA" python3 local_test/diagnostics/check_rate.py | tail -12
 
 echo
 echo "=== 2/4  PrC-1 preprocessing (the real script) ==="
-# Never delete a real cache: only clear the synthetic one under local_test.
+# Never delete a real cache: only clear the fetched local subset's output.
 case "$DATA" in
   */local_test/data/seed4) rm -rf "$DATA/eeg_processed_data" ;;
   *) echo "  (real dataset -- writing to $DATA/eeg_processed_data,"

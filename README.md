@@ -5,11 +5,6 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Status: Production Ready](https://img.shields.io/badge/Status-Production%20Ready-brightgreen.svg)]()
 
-> **Official Repository for IIT Mandi EEG Spatial Super-Resolution Research**  
-> **Target Venue:** IEEE Transactions on Cybernetics / IEEE SMC  
-> **Authors:** Abhishek R. (Lead), Abhishek Rathore (Colleague), Prof. Arnav Bhavsar (Supervisor)  
-> **Affiliation:** Indian Institute of Technology Mandi (IIT Mandi)
-
 ---
 
 ## 📌 Table of Contents
@@ -22,7 +17,6 @@
    - [C. Joint Cross-Dataset Training (DEAP + SEED-IV + PhysioNet + THINGS-EEG2, tested on SRM)](#c-joint-cross-dataset-training)
    - [D. Running Unified Benchmarks](#d-running-unified-benchmarks)
 5. [Deep Dive Documents & Subfolder READMEs](#-deep-dive-documents--subfolder-readmes)
-6. [Weights & Biases (WandB) Integration](#-weights--biases-wandb-integration)
 
 ---
 
@@ -86,7 +80,7 @@ EEG-MTP/
 │   ├── README.md                   # Benchmark guide & probe documentation
 │   ├── benchmarks/                 # bench_all / bench_deap / bench_localizemi / bench_npz_stad
 │   ├── diagnostics/                # diag_* probes (conditioning ceiling, latent, t-sweep, DDIM...), check_rate
-│   ├── data_prep/                  # prep_deap(_raw), prep_localizemi, add_window_split, make_fake_seed4
+│   ├── data_prep/                  # prep_deap(_raw), prep_localizemi, add_window_split
 │   ├── downstream/                 # Downstream emotion-classification on reconstructed EEG
 │   ├── verification/               # smoke_test_joint, verify_fixes, verify_oneshot
 │   └── scripts/                    # run_sr.sh, run_smoke.sh, fetch_subset.sh, push_to_server.sh
@@ -213,27 +207,3 @@ python3 local_test/benchmarks/bench_all.py \
 * 📁 **[`local_test/README.md`](local_test/README.md)**: Diagnostic probes and evaluation scripts.
 * 📁 **[`mae_pretrain_seed4/README.md`](mae_pretrain_seed4/README.md)**: MAE ViT pretraining guide.
 * 📁 **[`preprocessing/seed4/README.md`](preprocessing/seed4/README.md)**: PrC-1 filtering and bad-channel masking protocol.
-
----
-
-## 📊 Weights & Biases (WandB) Integration
-
-`res_stad/train_joint.py` has it built in: add `--wandb <project>` (after `wandb login`); metrics are always also written to
-`metrics.jsonl` in the run folder. To enable it by hand in `res_stad/train_fixed_montage.py`:
-
-```python
-import wandb
-
-# In main():
-wandb.init(project="eeg-spatial-super-resolution", name=f"ResSTAD-lr{args.lr_channels}-{args.residual_base}", config=vars(args))
-
-# In validation loop:
-wandb.log({
-    "epoch": epoch + 1,
-    "train/loss": train_loss,
-    "val/loss": val_loss,
-    "val/gen_pcc": gen_chan,
-    "val/nmse": mean_nmse,
-    "val/snr": mean_snr
-})
-```

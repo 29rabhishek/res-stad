@@ -1,8 +1,6 @@
 # Research Chronology, Mathematical Audits & Breakthrough History
 
 **Project:** EEG Spatial Super-Resolution via Residual Spatio-Temporal Attention Diffusion (Res-STAD) with Multi-Scale Fractal Energy (MFE)  
-**Authors:** Abhishek R. (Lead), Abhishek Rathore (Colleague), Prof. Arnav Bhavsar (Supervisor)  
-**Affiliation:** Indian Institute of Technology Mandi (IIT Mandi)
 
 ---
 
