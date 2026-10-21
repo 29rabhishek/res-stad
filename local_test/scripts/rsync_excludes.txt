@@ -1,0 +1,37 @@
+# Environments and VCS
+.git/
+.conda/
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Backups and local scratch
+.orig_backup/
+local_test/data/
+
+# Reference PDFs -- already on the server, and large
+Papers/
+
+# Model checkpoints and cached arrays -- regenerate on the server
+*.pth
+*.pt
+*.npy
+*.npz
+*.mat
+*.dat
+
+# Run artefacts
+*.png
+*.out
+*.log
+*.pid
+results*/
+topomap_results*/
+test_figures*/
+*_evaluation/
+res_stad/trial/
+.DS_Store
+*.safetensors
