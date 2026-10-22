@@ -518,18 +518,27 @@ def run_stad(a, dev):
         for k in STAD_STRUCT:
             setattr(a, k, ck["args"][k])
         mae = build_mae(a)                                # weights come from last.pt together with the rest
+    elif a.init:                                          # new run (fresh optimizer / schedule) from existing STAD weights
+        ick = torch.load(a.init, map_location="cpu", weights_only=False)
+        for k in STAD_STRUCT:
+            setattr(a, k, ick["args"][k])
+        seed_everything(a.seed)
+        mae = build_mae(a)                                # the frozen MAE's weights are inside the STAD checkpoint
     else:
         if not a.mae:
-            raise SystemExit("stad needs --mae <best.pt from the mae stage> (or --resume with an existing last.pt)")
+            raise SystemExit("stad needs --mae <best.pt from the mae stage> (or --init / --resume)")
         seed_everything(a.seed)
         mck = torch.load(a.mae, map_location="cpu", weights_only=False)
         for k in MAE_STRUCT:
             setattr(a, k, mck["args"][k])
         mae = build_mae(a); mae.load_state_dict(mck["model"])
     model = JointSTAD(mae, a.patch, a.dim, a.stc_layers, a.den_layers, a.heads, harmonics=a.harmonics).to(dev)
+    if a.init and not ck:
+        model.load_state_dict(ick["model"])               # includes the latent scale
+        log.info(f"initialised from {a.init} (epoch {ick.get('epoch')}); fresh optimizer and schedule")
     ds, tl = loaders(a, "train", a.ratios)
     vls = val_loaders(a, "val", a.ratios)
-    if not ck:
+    if not ck and not a.init:
         if a.latent_scale == "auto":
             s = measure_scale(model, tl, dev); log.info(f"measured latent_scale = {s:.3f}")
         else:
@@ -542,12 +551,15 @@ def run_stad(a, dev):
         w_mfe = mfe_weight(a, ep)
         miss = b["valid"].clone(); miss.scatter_(1, b["lr_idx"], 0.0)     # unobserved + recorded
         with autocast(dev):
-            eps, pred = model(b)
+            eps, pred, t = model(b, return_t=True)
             pred = pred.float()
             sr_l = ((pred - b["sr"]) ** 2 * b["valid"][..., None]).mean()
             pcc_l = pcc_loss(pred, b["sr"], miss)
-            mfe_l = (mfe_loss(mfe_fn, pred, b["sr"], b["valid"], a.mfe_channels)
-                     if w_mfe > 0 else pred.new_zeros(()))
+            mfe_l = pred.new_zeros(())
+            if w_mfe > 0:                                 # entropy of the decoded estimate only means something at low noise
+                low = t < a.mfe_tmax
+                if bool(low.any()):
+                    mfe_l = mfe_loss(mfe_fn, pred[low], b["sr"][low], b["valid"][low], a.mfe_channels)
             total = eps + a.sr_w * sr_l + a.pcc_w * pcc_l + w_mfe * mfe_l
         return dict(loss=total, eps=eps, sr=sr_l, pcc_loss=pcc_l, mfe=mfe_l, w_mfe=pred.new_tensor(w_mfe))
 
@@ -686,7 +698,9 @@ def main():
     p.add_argument("--latent_scale", default="auto")
     p.add_argument("--sr_w", type=float, default=1.0, help="masked signal-space MSE weight")
     p.add_argument("--pcc_w", type=float, default=0.1, help="1-PCC on unobserved recorded channels")
-    p.add_argument("--mfe_weight", type=float, default=0.05)
+    p.add_argument("--mfe_weight", type=float, default=0.05, help="final MFE weight; ramped in by --mfe_start / --mfe_ramp (epochs)")
+    p.add_argument("--mfe_tmax", type=int, default=1000, help="MFE only on samples with diffusion step t < this (of 1000); 1000 = all")
+    p.add_argument("--init", default=None, help="stad: start a NEW run (fresh optimizer and schedule) from this STAD best.pt / snapshot")
     p.add_argument("--mfe_start", type=int, default=20); p.add_argument("--mfe_ramp", type=int, default=30)
     p.add_argument("--mfe_channels", type=int, default=16, help="random channel subset per step; 0 = all")
     p.add_argument("--mfe_m", type=int, default=2); p.add_argument("--mfe_n", type=float, default=2.0)

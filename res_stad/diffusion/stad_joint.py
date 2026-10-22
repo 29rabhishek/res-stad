@@ -68,8 +68,9 @@ class JointSTAD(nn.Module):
         return torch.nan_to_num(x0, nan=0.0, posinf=c, neginf=-c).clamp(-c, c)
 
     # -- training ---------------------------------------------------------------
-    def forward(self, b):
-        """-> noise-prediction loss and the decoded SR (signal space) for auxiliary losses."""
+    def forward(self, b, return_t=False):
+        """-> noise-prediction loss and the decoded SR (signal space) for auxiliary losses
+        (plus the sampled timesteps when return_t, so a loss can be restricted to low-noise samples)."""
         sr, pos = b["sr"], b["pos"]
         base = self.anchor(b)
         z0 = self.encode(sr - base, pos)
@@ -81,7 +82,8 @@ class JointSTAD(nn.Module):
         loss = nn.functional.mse_loss(eps, noise)
         with torch.amp.autocast(device_type=sr.device.type, enabled=False):
             pred = self.decode(self._x0(zt, eps, t).float(), pos, sr.shape[-1]) + base
-        return loss, torch.nan_to_num(pred, nan=0.0, posinf=1e3, neginf=-1e3)
+        pred = torch.nan_to_num(pred, nan=0.0, posinf=1e3, neginf=-1e3)
+        return (loss, pred, t) if return_t else (loss, pred)
 
     # -- inference ----------------------------------------------------------------
     @torch.no_grad()
