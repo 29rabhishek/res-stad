@@ -214,7 +214,7 @@ def fit(a, dev, log, stage, out, model, params, ds, tl, train_step, validate, wd
         ema.load_state_dict(ck["ema"])
     guard = SpikeGuard(a.spike_factor) if getattr(a, "spike_factor", 0) else None
     snaps = Snapshots(out, a.snapshot_steps, a.keep_snapshots) if getattr(a, "snapshot_steps", 0) else None
-    mon = DivergenceMonitor(a.diverge_ratio, warmup_steps=getattr(a, "diverge_warmup", 3000)) if getattr(a, "diverge_ratio", 0) else None
+    mon = DivergenceMonitor(a.diverge_ratio, warmup_steps=getattr(a, "diverge_warmup", 300)) if getattr(a, "diverge_ratio", 0) else None
     pending_rng = ck["rng"] if ck else None               # restored inside the epoch loop, see below
     n_par = sum(p.numel() for p in params)
     log.info(f"[{stage}] {n_par / 1e6:.2f}M trainable params | {spe} steps/epoch x {a.epochs} epochs = {total} steps | "
@@ -553,8 +553,16 @@ def run_stad(a, dev):
         with autocast(dev):
             eps, pred, t = model(b, return_t=True)
             pred = pred.float()
-            sr_l = ((pred - b["sr"]) ** 2 * b["valid"][..., None]).mean()
-            pcc_l = pcc_loss(pred, b["sr"], miss)
+            if a.aux_tmax < 1000:                         # signal-space losses only where x0 is a meaningful estimate
+                keep = t < a.aux_tmax
+                if bool(keep.any()):
+                    sr_l = ((pred[keep] - b["sr"][keep]) ** 2 * b["valid"][keep][..., None]).mean()
+                    pcc_l = pcc_loss(pred[keep], b["sr"][keep], miss[keep])
+                else:
+                    sr_l = pcc_l = pred.new_zeros(())
+            else:
+                sr_l = ((pred - b["sr"]) ** 2 * b["valid"][..., None]).mean()
+                pcc_l = pcc_loss(pred, b["sr"], miss)
             mfe_l = pred.new_zeros(())
             if w_mfe > 0:                                 # entropy of the decoded estimate only means something at low noise
                 low = t < a.mfe_tmax
@@ -699,6 +707,7 @@ def main():
     p.add_argument("--sr_w", type=float, default=1.0, help="masked signal-space MSE weight")
     p.add_argument("--pcc_w", type=float, default=0.1, help="1-PCC on unobserved recorded channels")
     p.add_argument("--mfe_weight", type=float, default=0.05, help="final MFE weight; ramped in by --mfe_start / --mfe_ramp (epochs)")
+    p.add_argument("--aux_tmax", type=int, default=1000, help="signal-space (sr, pcc) losses only on samples with diffusion step t < this; 1000 = all. At high noise their gradient is up to ~30x the noise loss's (measured) and dominates the clipped update")
     p.add_argument("--mfe_tmax", type=int, default=1000, help="MFE only on samples with diffusion step t < this (of 1000); 1000 = all")
     p.add_argument("--init", default=None, help="stad: start a NEW run (fresh optimizer and schedule) from this STAD best.pt / snapshot")
     p.add_argument("--mfe_start", type=int, default=20); p.add_argument("--mfe_ramp", type=int, default=30)
@@ -721,7 +730,7 @@ def main():
     g.add_argument("--spike_factor", type=float, default=None, help="skip a step whose grad norm exceeds this x the recent median (stad default 10, mae off)")
     g.add_argument("--snapshot_steps", type=int, default=None, help="write a rolling model snapshot every N steps (stad default 5000, mae off)")
     g.add_argument("--keep_snapshots", type=int, default=4)
-    g.add_argument("--diverge_warmup", type=int, default=3000, help="steps before the divergence monitor starts judging")
+    g.add_argument("--diverge_warmup", type=int, default=300, help="steps before the divergence monitor starts judging")
     g.add_argument("--diverge_ratio", type=float, default=None, help="stop if the loss stays above this x its best (stad default 1.8, mae off)")
     g.add_argument("--val_steps", type=int, default=10, help="DDIM steps for STAD validation during training (eval uses --steps)")
     g.add_argument("--val_seed", type=int, default=1234, help="fixed masks / sampling noise for validation")

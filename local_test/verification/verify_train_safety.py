@@ -62,6 +62,9 @@ healthy = [m.update(s, 0.5 + 0.03 * (s % 3)) for s in range(0, 2000, 50)]
 check("monitor stays quiet on a healthy loss", not any(healthy) and m.healthy)
 trip = [m.update(2000 + 50 * i, 1.4) for i in range(3)]
 check("monitor trips after 3 windows above 1.8x the best loss", trip == [False, False, True] and not m.healthy)
+early = DivergenceMonitor()                      # the real MFE-run failure: healthy, then collapsed long before step 3,000
+trips = [early.update(s, 0.5) for s in range(50, 800, 50)] + [early.update(s, 2.0) for s in range(800, 1100, 50)]
+check("monitor catches a collapse that happens before step 3,000", any(trips) and trips.index(True) < 18, f"(tripped at window {trips.index(True) if any(trips) else None})")
 m2 = DivergenceMonitor(warmup_steps=1000)
 check("monitor ignores the warm-up period", not m2.update(10, 50.0))
 

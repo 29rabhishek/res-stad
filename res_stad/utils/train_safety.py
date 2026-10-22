@@ -105,11 +105,11 @@ class Snapshots:
 class DivergenceMonitor:
     """update(step, window_mean_loss) -> True when the run has diverged.
 
-    After `warmup_steps`, the reference is the lowest window loss seen so far.  Diverged = the loss stayed above
+    After `warmup_steps` (short: a run can collapse within its first 1,000 steps), the reference is the lowest window loss seen so far.  Diverged = the loss stayed above
     `ratio` x that reference for `patience` consecutive windows.  `healthy` is False as soon as one window is above
     the limit, so callers can refuse to overwrite their last good checkpoint with a state that may be going bad."""
 
-    def __init__(self, ratio=1.8, patience=3, warmup_steps=3000):
+    def __init__(self, ratio=1.8, patience=3, warmup_steps=300):
         self.ratio, self.patience, self.warmup = ratio, patience, warmup_steps
         self.ref, self.bad, self.healthy = float("inf"), 0, True
 
