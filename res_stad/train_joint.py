@@ -46,6 +46,7 @@ from diffusion.stad_joint import JointSTAD
 from losses.mfe_profile_loss import MFEProfileLoss
 from mae.mae_pos import PosMAE
 from utils.run_logger import RunLogger
+from utils.train_safety import DivergenceMonitor, EMA, Snapshots, SpikeGuard
 
 MAE_STRUCT = ("patch", "dim", "mae_depth", "heads", "latent_dim")
 STAD_STRUCT = MAE_STRUCT + ("stc_layers", "den_layers", "harmonics")
@@ -208,16 +209,25 @@ def fit(a, dev, log, stage, out, model, params, ds, tl, train_step, validate, wd
         ep0, skip, gstep = ck["epoch"], ck["step_in_epoch"], ck["gstep"]
         best, best_ep = ck["best"], ck["best_epoch"]
         sums, nsum, skipped = ck["sums"], ck["nsum"], ck["skipped"]
+    ema = EMA(params, a.ema) if getattr(a, "ema", 0) else None            # weights used for validation / best.pt / eval
+    if ema is not None and ck and ck.get("ema"):
+        ema.load_state_dict(ck["ema"])
+    guard = SpikeGuard(a.spike_factor) if getattr(a, "spike_factor", 0) else None
+    snaps = Snapshots(out, a.snapshot_steps, a.keep_snapshots) if getattr(a, "snapshot_steps", 0) else None
+    mon = DivergenceMonitor(a.diverge_ratio, warmup_steps=getattr(a, "diverge_warmup", 3000)) if getattr(a, "diverge_ratio", 0) else None
     pending_rng = ck["rng"] if ck else None               # restored inside the epoch loop, see below
     n_par = sum(p.numel() for p in params)
     log.info(f"[{stage}] {n_par / 1e6:.2f}M trainable params | {spe} steps/epoch x {a.epochs} epochs = {total} steps | "
              f"lr {a.lr:g} {a.sched} (warmup {a.warmup_steps}, floor {a.min_lr_ratio:g}) | device {dev}")
+    log.info(f"[{stage}] safeguards: ema {getattr(a, 'ema', 0)} | spike skip x{getattr(a, 'spike_factor', 0)} median | "
+             f"snapshots every {getattr(a, 'snapshot_steps', 0)} | diverge stop at {getattr(a, 'diverge_ratio', 0)}x best loss")
 
     def save_last(epoch, step_in_epoch):
         save_atomic(dict(stage=stage, model=model.state_dict(), opt=opt.state_dict(),
                          sched=sched.state_dict() if sched else None,
                          epoch=epoch, step_in_epoch=step_in_epoch, gstep=gstep, best=best, best_epoch=best_ep,
                          sums={k: float(v) for k, v in sums.items()}, nsum=nsum, skipped=skipped,
+                         ema=ema.state_dict() if ema is not None else None,
                          args=vars(a), rng=get_rng(tl, ds)), out / "last.pt")
 
     if ep0 >= a.epochs:
@@ -250,10 +260,17 @@ def fit(a, dev, log, stage, out, model, params, ds, tl, train_step, validate, wd
             opt.zero_grad(set_to_none=True)
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
+            if guard is not None and guard.skip(float(gn)):
+                opt.zero_grad(set_to_none=True)
+                if guard.skipped <= 20 or guard.skipped % 100 == 0:
+                    log.warn(f"skipped a step: grad norm {float(gn):.3g} (total skipped {guard.skipped})")
+                continue
             opt.step()
             if sched is not None:
                 sched.step()
             gstep += 1
+            if ema is not None:
+                ema.update()
             for k, v in res.items():
                 v = v.detach().float()
                 sums[k] = sums.get(k, 0) + v; win[k] = win.get(k, 0) + v
@@ -271,8 +288,18 @@ def fit(a, dev, log, stage, out, model, params, ds, tl, train_step, validate, wd
                          f" | lr {lr:.2e} | {nwin / max(now - t_win, 1e-9):.2f} it/s" +
                          (f" | gpu {mem['gpu_mem_gb']:.1f} GB" if mem else ""))
                 win, nwin, t_win = {}, 0, now
-            if a.ckpt_steps and gstep % a.ckpt_steps == 0:
+                if mon is not None and mon.update(gstep, vals["loss"]):
+                    log.warn(f"DIVERGED: loss {vals['loss']:.3f} stayed above {mon.ratio}x its best ({mon.ref:.3f}) for "
+                             f"{mon.patience} windows. Stopping; last.pt and the snapshots were NOT overwritten with this state.")
+                    log.metrics("diverged", gstep, loss=vals["loss"], reference=mon.ref)
+                    log.close()
+                    sys.exit(3)
+            healthy = mon is None or mon.healthy
+            if a.ckpt_steps and gstep % a.ckpt_steps == 0 and healthy:
                 save_last(ep, i + 1)
+            if snaps is not None and healthy:
+                snaps.maybe(gstep, lambda: dict(model=model.state_dict(), ema=ema.state_dict() if ema is not None else None,
+                                                 gstep=gstep, epoch=ep))
             if a.stop_after_steps and gstep >= a.stop_after_steps:
                 save_last(ep, i + 1)
                 log.info(f"stopping at step {gstep} (--stop_after_steps); resume with --resume")
@@ -281,18 +308,22 @@ def fit(a, dev, log, stage, out, model, params, ds, tl, train_step, validate, wd
         skip = 0
         avg = {k: float(v) / max(nsum, 1) for k, v in sums.items()}
         t_val = time.time()
-        v = validate()
-        better = best is None or (v["sel"] > best if v["higher"] else v["sel"] < best)
-        if better:
-            best, best_ep = v["sel"], ep + 1
-            save_atomic(dict(model=model.state_dict(), args=vars(a), epoch=ep + 1, val=v["metrics"]), out / "best.pt")
+        with (ema.swapped() if ema is not None else nullcontext()):           # validate (and save best.pt) with the EMA weights
+            v = validate()
+            better = best is None or (v["sel"] > best if v["higher"] else v["sel"] < best)
+            if better:
+                best, best_ep = v["sel"], ep + 1
+                save_atomic(dict(model=model.state_dict(), args=vars(a), epoch=ep + 1, val=v["metrics"]), out / "best.pt")
         log.metrics("val", gstep, epoch=ep + 1, **v["metrics"])
         log.metrics("epoch", gstep, epoch=ep + 1, lr=opt.param_groups[0]["lr"], seconds=time.time() - t_ep,
-                    val_seconds=time.time() - t_val, best=best, skipped=skipped, **{f"train_{k}": x for k, x in avg.items()})
+                    val_seconds=time.time() - t_val, best=best, skipped=skipped,
+                    spikes_skipped=guard.skipped if guard is not None else 0, **{f"train_{k}": x for k, x in avg.items()})
         log.info(f"[{stage}] ===== epoch {ep + 1}/{a.epochs} | train " +
                  " ".join(f"{k} {x:.4f}" for k, x in avg.items() if k != "grad_norm") + f" | val {v['text']} | "
-                 f"best {best:.4f} @ ep {best_ep}{' *' if better else ''} | {time.time() - t_ep:.0f}s")
-        save_last(ep + 1, 0)
+                 f"best {best:.4f} @ ep {best_ep}{' *' if better else ''} | {time.time() - t_ep:.0f}s"
+                 + (f" | spikes skipped {guard.skipped}" if guard is not None else ""))
+        if mon is None or mon.healthy:
+            save_last(ep + 1, 0)
     log.info(f"[{stage}] finished: best {best:.4f} at epoch {best_ep}; logs in {out}")
 
 
@@ -672,6 +703,12 @@ def main():
     g.add_argument("--warmup_steps", type=int, default=500)
     g.add_argument("--min_lr_ratio", type=float, default=0.1, help="cosine floor as a fraction of --lr")
     g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--ema", type=float, default=None, help="EMA decay of the weights used for validation/best.pt/eval (stad default 0.999, mae off)")
+    g.add_argument("--spike_factor", type=float, default=None, help="skip a step whose grad norm exceeds this x the recent median (stad default 10, mae off)")
+    g.add_argument("--snapshot_steps", type=int, default=None, help="write a rolling model snapshot every N steps (stad default 5000, mae off)")
+    g.add_argument("--keep_snapshots", type=int, default=4)
+    g.add_argument("--diverge_warmup", type=int, default=3000, help="steps before the divergence monitor starts judging")
+    g.add_argument("--diverge_ratio", type=float, default=None, help="stop if the loss stays above this x its best (stad default 1.8, mae off)")
     g.add_argument("--val_steps", type=int, default=10, help="DDIM steps for STAD validation during training (eval uses --steps)")
     g.add_argument("--val_seed", type=int, default=1234, help="fixed masks / sampling noise for validation")
     g.add_argument("--val_batches", type=int, default=None,
@@ -690,6 +727,11 @@ def main():
         a.val_batches = 0
     if a.split is None:
         a.split = "val" if a.stage == "mae_eval" else "test"
+    stad = a.stage == "stad"                                  # run-safety defaults: on for STAD, off for the MAE
+    a.ema = (0.999 if stad else 0.0) if a.ema is None else a.ema
+    a.spike_factor = (10.0 if stad else 0.0) if a.spike_factor is None else a.spike_factor
+    a.snapshot_steps = (5000 if stad else 0) if a.snapshot_steps is None else a.snapshot_steps
+    a.diverge_ratio = (1.8 if stad else 0.0) if a.diverge_ratio is None else a.diverge_ratio
     dev = torch.device(a.device)
     {"mae": run_mae, "stad": run_stad, "eval": run_eval, "mae_eval": run_mae_eval}[a.stage](a, dev)
 
