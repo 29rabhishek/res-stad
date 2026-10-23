@@ -1,0 +1,212 @@
+% Methods section for the ISBI paper (middle length: clearer than methodology_short.tex,
+% shorter than methodology_detailed.tex).  Bold run-in headings, notation defined once and reused.
+% Fragment: paste between the Introduction and the Experiments/Results sections.
+% TODO marks numbers to confirm against the final run; \cite keys are placeholders.
+% Needs: amsmath, booktabs, graphicx (standard in the ISBI template).
+
+\section{Methods}
+\label{sec:methods}
+
+\textbf{Problem and overview.}
+Let $\mathbf{X}\in\mathbb{R}^{C\times T}$ be a window of EEG recorded with $C$ electrodes at 3-D scalp positions
+$\mathbf{p}_1,\dots,\mathbf{p}_C$, and let $\mathcal{S}$ be the set of $K=\lceil C/\rho\rceil$ electrodes that are
+observed, where $\rho$ is the upsampling ratio. The observed channels are
+$\mathbf{X}_{\mathrm{LR}}=\mathbf{X}_{\mathcal{S}}\in\mathbb{R}^{K\times T}$. Spatial super-resolution (SR) estimates the
+remaining $C-K$ channels from $\mathbf{X}_{\mathrm{LR}}$ and the electrode positions. Earlier diffusion-based EEG SR models
+identify a channel by its index in the data tensor, which ties a model to one electrode layout. Here, we identify channels
+only by their 3-D coordinates, so that $C$, $K$ and $\mathcal{S}$ can change from window to window and one set of weights
+can be trained on, and applied to, any montage.
+
+Res-STAD (Fig.~\ref{fig:overview}) has three parts. (i)~An inverse-distance-weighted (IDW) \emph{anchor} gives a coarse
+estimate of every channel from geometry alone. (ii)~A masked autoencoder, trained first and then frozen, maps each
+(channel, time-patch) to a compact latent token and back. (iii)~A conditional latent diffusion model generates the latent of
+the \emph{residual} between the true signal and the anchor, given the observed channels. At inference, the generated
+residual is decoded and added to the anchor.
+
+\begin{figure*}[t]
+  \centering
+  % TODO: replace with the architecture figure.  \includegraphics[width=\textwidth]{figs/overview.pdf}
+  \fbox{\parbox{0.96\textwidth}{\centering\vspace{3cm}\textbf{[Figure 1 placeholder]}\vspace{3cm}}}
+  \caption{\textbf{\emph{Overview of Res-STAD.}} The observed channels give an IDW anchor. A diffusion model denoises the
+  latent of the residual (signal minus anchor) over tokens placed by electrode coordinates, and is conditioned on tokens
+  built from the observed channels with universal graph-Laplacian harmonics. The decoded residual is added back to the
+  anchor.}
+  \label{fig:overview}
+\end{figure*}
+
+\textbf{Datasets.}
+We trained on four public datasets that differ in montage, sampling rate and task: DEAP \cite{deap}, PhysioNet motor
+movement/imagery \cite{physionet}, SEED-IV \cite{seed4} and THINGS-EEG2 \cite{things} (Table~\ref{tab:data}), split by
+subject. The SRM resting-state dataset \cite{srm} was held out entirely as the test set: none of it was used for
+training, validation, model selection or latent scaling, so it also measures transfer to a recording setup the model has
+not seen.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{\emph{Datasets after preprocessing.}} All data are at 256\,Hz in 4\,s windows. Train windows are
+counted over training subjects.}
+\label{tab:data}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccrl}
+\toprule
+Dataset & $C$ & Native Hz & Notch (Hz) & Train windows & Use \\
+\midrule
+DEAP         & 32 & 512  & 50 & 27,324 & train \\
+PhysioNet    & 64 & 160  & 60 & 38,501 & train \\
+SEED-IV      & 62 & 200  & 50 & 32,565 & train \\
+THINGS-EEG2  & 63 & 1000 & 50 & 70,145 & train \\
+SRM          & 64 & 1024 & 50 & ---    & test (9,180) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Preprocessing.}
+A joint model should not be able to recognise a dataset from how it was processed, so every recording went through one
+pipeline with identical parameters; only the mains notch differs, because it depends on where the data were recorded.
+The steps were: (1)~zero-phase band-pass at 0.5--75\,Hz, where 75\,Hz lies below the Nyquist frequency of every dataset
+(lowest: 80\,Hz), so no dataset ends at a distinct frequency; (2)~mains notch; (3)~resampling to 256\,Hz;
+(4)~bad-channel repair: in each 60\,s block, a channel that is flat, an outlier in variance or weakly correlated with
+the others is replaced by spherical-spline interpolation and flagged in a mask, and the mask excludes it from every loss
+and metric, so the model is never scored against an interpolated ``ground truth''; (5)~common-average re-referencing;
+(6)~normalisation with one robust (median, $1.4826\times$MAD) pair per recording, computed over all channels and samples.
+We deliberately did not normalise per channel, because that would remove the relative amplitudes between electrodes that
+the model has to learn; and (7)~soft clipping with $5\tanh(x/5)$ and non-overlapping 4\,s windows ($T=1024$).
+Electrode coordinates were looked up from the channel \emph{names} on the standard\_1005 montage, never from an index, and
+divided by a fixed head radius of 0.12\,m.
+
+\textbf{Tokens and position encoding.}
+Each channel is split into $N=32$ patches of $P=32$ samples (125\,ms), giving one token per (channel, patch). A token is
+identified only by its electrode coordinate and patch index,
+\begin{equation}
+\mathbf{h}_{c,n}=W\,\mathbf{x}_{c,n}+\phi(\mathbf{p}_c)+\tau_n,
+\label{eq:token}
+\end{equation}
+where $\mathbf{x}_{c,n}\in\mathbb{R}^{P}$ is the patch, $W\in\mathbb{R}^{d\times P}$ a learned linear patch embedding into
+the token width $d{=}256$, $\tau_n\in\mathbb{R}^{d}$ a fixed sine--cosine code of the patch index and $\phi$ an
+MLP on multi-frequency Fourier features of the coordinate (output size $d$). A channel therefore has no parameters of its own, in contrast
+to a model with a per-channel embedding or a convolution over the channel axis, and no parameter depends on the number or
+order of channels. The autoencoder, the conditioning module and the denoiser below each embed their tokens in this way,
+with their own $W$ and $\phi$ (the weights are not shared). Only the channel axis is free: all data have the same
+length ($T=1024$ at 256\,Hz), so $N$ is fixed.
+
+\textbf{Geometric anchor.}
+Scalp potentials are smooth in space because of volume conduction, so interpolation already explains much of the missing
+signal. Rather than generating voltages from noise, the model only has to supply what interpolation misses. For channel
+$c$, the anchor averages its $k{=}4$ nearest observed electrodes $\mathcal{N}_c$,
+\begin{equation}
+\tilde{\mathbf{X}}_c=\sum_{j\in\mathcal{N}_c}w_{cj}\,\mathbf{X}_{\mathrm{LR}}^{(j)},\qquad
+w_{cj}\propto\|\mathbf{p}_c-\mathbf{p}_j\|^{-1},\ \ \textstyle\sum_{j}w_{cj}=1,
+\end{equation}
+and the estimate is $\hat{\mathbf{X}}=\tilde{\mathbf{X}}+\Delta$, with $\Delta$ generated by the diffusion model. The
+weights depend only on coordinates, so the anchor works for any montage and any observed subset.
+
+\textbf{Latent space: position-aware masked autoencoder.}
+We trained a masked autoencoder \cite{mae} on all training datasets, with an encoder $E$ (6 layers, width 256) and a
+decoder $D$ (3 layers, width 192) joined by a linear bottleneck of width $d_z{=}32$, so each token has a compact latent.
+The encoder input is the token of Eq.~\eqref{eq:token}, and the decoder adds the same kind of position code to every
+(channel, patch) before predicting its samples.
+Because super-resolution hides whole electrodes rather than isolated samples, 50\% of the tokens of a window were masked,
+either independently or channel-wise (all tokens of the chosen channels), with equal probability, and the loss was the
+mean squared error on the masked patches. The autoencoder was then frozen. The diffusion model works on the latent of the
+residual $\mathbf{R}=\mathbf{X}-\tilde{\mathbf{X}}$,
+\begin{equation}
+\mathbf{z}_0=s\,E(\mathbf{R})\in\mathbb{R}^{CN\times d_z},
+\end{equation}
+where $s$ is one constant, the reciprocal of the standard deviation of $E(\mathbf{R})$ measured on training batches, so
+that the latent has unit variance like the diffusion noise. Without it, the latent was much smaller than the noise and
+most diffusion steps carried no signal.
+
+\textbf{Conditioning on the observed channels.}
+A spatio-temporal conditioning (STC) module turns $\mathbf{X}_{\mathrm{LR}}$ into the tokens the denoiser attends to. For
+observed channel $k$ and patch $n$, its input token is
+\begin{equation}
+\mathbf{f}_{k,n}=\mathbf{h}_{k,n}+\mathbf{c}_{k,n}+\alpha_t\,W_h\,\mathbf{u}(\mathbf{p}_k),
+\label{eq:stc}
+\end{equation}
+the sum of three parts. First, $\mathbf{h}_{k,n}$ is the token of Eq.~\eqref{eq:token}, with the STC's own $W$ and $\phi$.
+Second, $\mathbf{c}_{k,n}=\mathrm{Conv}(\mathbf{x}_k)_n+\psi(t)$ is a context term: $\mathrm{Conv}$ is a 1-D convolution of the
+whole signal of channel $k$ (weights shared by all channels), averaged within patch $n$, and $\psi(t)$ is an embedding of
+the diffusion step $t$. Third, the spatial prior is a 16-dimensional graph-harmonic code $\mathbf{u}(\mathbf{p}_k)$ of the
+electrode, mapped to the token width by a learned linear layer $W_h\in\mathbb{R}^{d\times 16}$ and scaled by a
+step-dependent gate $\alpha_t\in[0,1]$; both
+$\mathbf{u}$ and $\alpha_t$ are defined in the next paragraph. If a channel was repaired in
+preprocessing, its tokens are replaced by a learned ``missing'' token, so that the network can tell an interpolated channel
+from a recorded one. A 4-layer transformer encoder with full self-attention over all $KN$ tokens then gives the
+conditioning tokens $\mathbf{Z}_c\in\mathbb{R}^{KN\times d}$ and their mean $\bar{\mathbf{z}}_c$. We keep one token per
+(channel, patch) rather than pooling over time, so that the denoiser can attend to time-localised evidence.
+
+\textbf{Universal graph harmonics.}
+The spatial prior $\mathbf{u}(\mathbf{p})\in\mathbb{R}^{16}$ is a spectral position code from an electrode graph.
+Eigenvectors of a graph built separately for each montage would not mean the same thing across datasets, so we built
+\emph{one} graph over all electrodes of the standard\_1005 montage (a symmetrised 6-nearest-neighbour graph on the 3-D
+positions). The eigenvectors of the 16 smallest non-zero eigenvalues of its normalised Laplacian, with the constant mode
+removed, form a basis of smooth functions on the scalp. For an arbitrary electrode, $\mathbf{u}(\mathbf{p})$ is the
+inverse-distance interpolation of the basis values at its three nearest graph nodes, so the same 16 functions describe every
+montage. In Eq.~\eqref{eq:stc} the prior is scaled by $\alpha_t=\sqrt{\bar\alpha_t}$, the coefficient of the clean signal in
+the forward process: at high noise there is no signal to locate on the scalp and the prior is switched off, and at low noise
+it applies in full. The graph is used only to build this positional feature. There is no message passing, and the graph
+does not restrict attention.
+
+\textbf{Denoiser and sampling.}
+With a cosine schedule over 1000 steps, the latent is noised as
+$\mathbf{z}_t=\sqrt{\bar\alpha_t}\,\mathbf{z}_0+\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon$, $\boldsymbol\epsilon\sim\mathcal{N}(\mathbf{0},\mathbf{I})$,
+and the denoiser $\boldsymbol\epsilon_\theta(\mathbf{z}_t,\mathbf{P},t,\mathbf{Z}_c,\bar{\mathbf{z}}_c)$ predicts $\boldsymbol\epsilon$.
+It operates on the $CN$ tokens of the \emph{target} montage. Each is embedded as in Eq.~\eqref{eq:token}, except that the
+content term is a learned linear map of the noisy latent $\mathbf{z}_t$ ($d_z\to d$) instead of a signal patch, so the denoiser is queried by
+coordinate and the number of output channels is free and can exceed $K$. It has six blocks, each with self-attention over
+the target tokens, cross-attention to $\mathbf{Z}_c$ and a feed-forward layer. The diffusion step and $\bar{\mathbf{z}}_c$
+modulate every block through adaptive layer normalisation with zero-initialised gates \cite{dit}. The observed channels
+thus reach the output by two routes: through the anchor, which defines the target, and through cross-attention. At test time
+we start from Gaussian noise, run a deterministic 50-step DDIM chain \cite{ddim}, and return
+$\hat{\mathbf{X}}=\tilde{\mathbf{X}}+D(\hat{\mathbf{z}}_0/s)$.
+
+\textbf{Training objective.}
+Besides $\mathcal{L}_\epsilon=\|\boldsymbol\epsilon_\theta-\boldsymbol\epsilon\|_2^2$, we supervise the signal that the network
+output implies. From $\hat{\mathbf{z}}_0=(\mathbf{z}_t-\sqrt{1-\bar\alpha_t}\,\boldsymbol\epsilon_\theta)/\sqrt{\bar\alpha_t}$ we
+decode $\hat{\mathbf{X}}=\tilde{\mathbf{X}}+D(\hat{\mathbf{z}}_0/s)$, so that gradients reach the denoiser through the frozen
+decoder in signal space, and apply
+\begin{align}
+\mathcal{L}_{\mathrm{sr}}&=\tfrac{1}{|\mathcal{V}|T}\textstyle\sum_{c\in\mathcal{V}}\|\hat{\mathbf{X}}_c-\mathbf{X}_c\|_2^2,\\
+\mathcal{L}_{\mathrm{pcc}}&=1-\tfrac{1}{|\mathcal{U}|}\textstyle\sum_{c\in\mathcal{U}}\mathrm{PCC}(\hat{\mathbf{X}}_c,\mathbf{X}_c),
+\end{align}
+where $\mathcal{V}$ are the recorded (not repaired) channels and $\mathcal{U}\subset\mathcal{V}$ those that are also
+unobserved.
+
+Pointwise losses reward over-smoothed estimates, so we add a multiscale fuzzy-entropy (MFE) profile loss that compares the
+signal complexity of the estimate with that of the recording across time scales. For a z-scored channel $y$ and scale $\tau$,
+let $y^{(\tau)}_j=\tfrac{1}{\tau}\sum_{i=1}^{\tau}y_{(j-1)\tau+i}$ be its coarse-graining. The fuzzy entropy \cite{fuzzyen} is
+$\mathrm{FuzzyEn}(\tau)=\ln\Phi^{m}(\tau)-\ln\Phi^{m+1}(\tau)$, where $\Phi^{m}(\tau)$ is the mean of
+$\exp(-d_{ij}^{\nu}/r)$ over pairs of length-$m$ templates of $y^{(\tau)}$, and $d_{ij}$ is their Chebyshev distance after
+mean-centring. The loss is
+\begin{equation}
+\mathcal{L}_{\mathrm{mfe}}=\frac{1}{\tau_{\max}}\sum_{\tau=1}^{\tau_{\max}}\big(\mathrm{FuzzyEn}_{\hat{\mathbf{X}}}(\tau)-\mathrm{FuzzyEn}_{\mathbf{X}}(\tau)\big)^2,
+\end{equation}
+averaged over channels, with $m{=}2$, $\nu{=}2$, $r{=}0.15$ and $\tau_{\max}{=}5$. The absolute value and the maximum are
+replaced by smooth surrogates to keep it differentiable, and it is computed on a random subset of 16 channels per step to
+limit its quadratic cost. The entropy of a decoded estimate is only meaningful when $\mathbf{z}_t$ still contains the
+signal, so $\mathcal{L}_{\mathrm{mfe}}$ is applied only to samples with a small diffusion step. The total loss is
+\begin{equation}
+\mathcal{L}=\mathcal{L}_\epsilon+\mathcal{L}_{\mathrm{sr}}+0.1\,\mathcal{L}_{\mathrm{pcc}}+\lambda_{\mathrm{mfe}}\,\mathcal{L}_{\mathrm{mfe}},
+\end{equation}
+where $\lambda_{\mathrm{mfe}}$ is zero for the first 20 epochs and then rises linearly to 0.05 over 30 epochs.
+% TODO: confirm weights and schedule against the final run (runs.jsonl); also --aux_tmax / --mfe_tmax
+% (code default 1000 = no restriction) and write the values actually used.
+
+\textbf{Implementation.}
+Each batch comes from a single dataset, so all tensors share $C$ and $T$; datasets are sampled with probability
+proportional to $n^{0.5}$ ($n$: number of windows) so that large datasets do not dominate. The observed electrodes are
+chosen by farthest-point sampling on the coordinates, from a random start electrode in training and a fixed one in
+validation and test, and $\rho\in\{4,8\}$ is drawn per batch. The autoencoder (6.2\,M parameters) was trained with AdamW
+(learning rate $2\times10^{-4}$, weight decay 0.05, batch size 32, cosine schedule). Res-STAD has 13.9\,M trainable
+parameters (STC 3.8\,M, denoiser 10.2\,M) and was trained with AdamW (learning rate $10^{-4}$, weight decay 0.01, cosine
+schedule with warm-up), gradient clipping at 1 and an exponential moving average of the weights (decay 0.999) used for
+validation and testing. % TODO: epochs and batch size of the final run.
+
+\textbf{Evaluation.}
+All metrics were computed on channels that were unobserved and actually recorded (not repaired), per channel and window,
+and averaged over these (window, channel) pairs: Pearson correlation (PCC) over time, normalised mean squared error
+$\sum(\hat{x}-x)^2/\sum x^2$ (NMSE) and peak signal-to-noise ratio (PSNR, peak $=\max|x|$ of that channel and window). We
+compared Res-STAD with three classical baselines that use the same observed channels: copying the nearest electrode, IDW,
+and spherical-spline interpolation \cite{perrin}. We report $\rho=4$ and $\rho=8$ on the held-out SRM dataset; the validation
+subjects of the training datasets (which have no test split) give the in-domain reference.
+% TODO: delete the last clause if in-domain (validation) results are not reported.

@@ -57,29 +57,40 @@ with tempfile.TemporaryDirectory() as d:
     check("Snapshots keeps only the newest N", names == ["snap_0000800.pt", "snap_0000900.pt", "snap_0001000.pt"], str(names))
 
 # DivergenceMonitor
-m = DivergenceMonitor(ratio=1.8, patience=3, warmup_steps=100)
-healthy = [m.update(s, 0.5 + 0.03 * (s % 3)) for s in range(0, 2000, 50)]
-check("monitor stays quiet on a healthy loss", not any(healthy) and m.healthy)
-trip = [m.update(2000 + 50 * i, 1.4) for i in range(3)]
-check("monitor trips after 3 windows above 1.8x the best loss", trip == [False, False, True] and not m.healthy)
-early = DivergenceMonitor()                      # the real MFE-run failure: healthy, then collapsed long before step 3,000
-trips = [early.update(s, 0.5) for s in range(50, 800, 50)] + [early.update(s, 2.0) for s in range(800, 1100, 50)]
-check("monitor catches a collapse that happens before step 3,000", any(trips) and trips.index(True) < 18, f"(tripped at window {trips.index(True) if any(trips) else None})")
-m2 = DivergenceMonitor(warmup_steps=1000)
-check("monitor ignores the warm-up period", not m2.update(10, 50.0))
+rng = torch.Generator().manual_seed(0)
+def noisy(base, n):                                 # healthy windows vary a lot (datasets differ in difficulty)
+    return [base * (0.55 + 0.9 * torch.rand((), generator=rng).item()) for _ in range(n)]
+m = DivergenceMonitor(warmup_steps=100)
+healthy = [m.update(100 + 50 * i, l, 0.5) for i, l in enumerate(noisy(0.5, 200))]
+check("monitor stays quiet on a noisy healthy run (windows from 0.55x to 1.45x of typical)", not any(healthy) and m.healthy)
+m = DivergenceMonitor(warmup_steps=100)
+for i, l in enumerate(noisy(0.5, 60)): m.update(100 + 50 * i, l, 0.5)
+m.update(5000, 0.1, 0.3)                            # one very lucky window must not become the reference
+check("one lucky low window does not trip the monitor afterwards", not any(m.update(5050 + 50 * i, 0.5, 0.5) for i in range(10)))
+trip = [m.update(6000 + 50 * i, 1.6, 0.5) for i in range(3)]
+check("loss test: 3 windows above 2x the median healthy loss trip it", trip == [False, False, True] and not m.healthy)
+m = DivergenceMonitor(warmup_steps=100)
+for i, l in enumerate(noisy(0.5, 60)): m.update(100 + 50 * i, l, 0.5)
+trip = [m.update(6000 + 50 * i, 0.6, g) for i, g in enumerate([4.0, 5.0, 7.0])]
+check("grad-norm test: 3 windows above 6x the median grad norm trip it before the loss moves", trip == [False, False, True])
+check("monitor ignores the warm-up period", not DivergenceMonitor(warmup_steps=1000).update(10, 50.0, 500.0))
 
-# Replay of the real failure
-p = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/bhallukah/s24013/joint_runs/stad/metrics.jsonl")
-if p.exists():
+# Replay of the real runs (losses and grad norms are window means, exactly what the monitor sees in training)
+logs = {"stad": ("first run, diverged ~step 41k", lambda s: 38000 < s < 45000),
+        "stad_base": ("healthy; was wrongly stopped at 43,700 by the old monitor", None),
+        "stad_ft": ("real instability onset ~27.7k", lambda s: 27500 < s < 29500),
+        "stad_mfe_aux": ("collapsed ~1.1-1.3k", lambda s: 1100 < s < 1600),
+        "stad_nomfe_aux": ("collapsed ~1.3-1.45k", lambda s: 1100 < s < 1700)}
+root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/bhallukah/s24013/joint_runs")
+for name, (what, window) in logs.items():
+    p = root / name / "metrics.jsonl"
+    if not p.exists():
+        continue
     rec = [json.loads(l) for l in open(p) if '"kind": "train"' in l]
-    mon, stopped = DivergenceMonitor(), None
+    mon, stop = DivergenceMonitor(), None
     for r in rec:
-        if mon.update(r["step"], r["loss"]):
-            stopped = r["step"]
-            break
-    last = rec[-1]["step"]
-    check("replay of the real diverged run: the monitor would have stopped it", stopped is not None and stopped < 45000,
-          f"(stopped at step {stopped}; the run was only stopped by hand at step {last})")
-else:
-    print("(replay skipped: no metrics file)")
+        if mon.update(r["step"], r["loss"], r["grad_norm"]):
+            stop = r["step"]; break
+    good = (stop is None) if window is None else (stop is not None and window(stop))
+    check(f"replay {name} ({what})", good, f"-> stops at {stop}")
 sys.exit(0 if ok else 1)

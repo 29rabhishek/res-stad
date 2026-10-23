@@ -103,25 +103,40 @@ class Snapshots:
 
 
 class DivergenceMonitor:
-    """update(step, window_mean_loss) -> True when the run has diverged.
+    """update(step, window_loss, window_grad_norm=None) -> True when the run has diverged.
 
-    After `warmup_steps` (short: a run can collapse within its first 1,000 steps), the reference is the lowest window loss seen so far.  Diverged = the loss stayed above
-    `ratio` x that reference for `patience` consecutive windows.  `healthy` is False as soon as one window is above
-    the limit, so callers can refuse to overwrite their last good checkpoint with a state that may be going bad."""
+    The reference is the MEDIAN of the healthy windows seen so far (never the minimum: a lucky 50-step window can be
+    half the typical loss, and a healthy run was once stopped for exceeding 1.8x such a minimum).  A window is bad when
+        loss > loss_ratio x median loss     or     grad_norm > gn_ratio x median grad norm.
+    The grad-norm test is the early one: before the loss moves, a real collapse shows the gradient norm growing
+    roughly 5x every 50 steps.  Only healthy windows enter the reference, so a collapse cannot become the baseline.
+    Diverged = `patience` bad windows in a row.  `healthy` is False after any bad window, so callers can refuse to
+    overwrite their last good checkpoint with a state that may be going bad."""
 
-    def __init__(self, ratio=1.8, patience=3, warmup_steps=300):
-        self.ratio, self.patience, self.warmup = ratio, patience, warmup_steps
-        self.ref, self.bad, self.healthy = float("inf"), 0, True
+    def __init__(self, loss_ratio=2.0, gn_ratio=6.0, patience=3, warmup_steps=300, min_history=6, history=400):
+        self.loss_ratio, self.gn_ratio, self.patience = loss_ratio, gn_ratio, patience
+        self.warmup, self.min_history = warmup_steps, min_history
+        self.losses = collections.deque(maxlen=history)
+        self.gns = collections.deque(maxlen=history)
+        self.bad, self.healthy, self.ref = 0, True, float("nan")
 
-    def update(self, step, loss):
-        if not math.isfinite(loss):
+    def update(self, step, loss, grad_norm=None):
+        if not math.isfinite(loss) or (grad_norm is not None and not math.isfinite(grad_norm)):
             self.bad, self.healthy = self.bad + 1, False
             return self.bad >= self.patience
         if step < self.warmup:
             return False
-        self.ref = min(self.ref, loss)
-        if loss > self.ratio * self.ref:
+        bad = False
+        if len(self.losses) >= self.min_history:
+            self.ref = statistics.median(self.losses)
+            bad = loss > self.loss_ratio * self.ref
+            if grad_norm is not None and self.gns:
+                bad = bad or grad_norm > self.gn_ratio * max(statistics.median(self.gns), 1e-8)
+        if bad:
             self.bad, self.healthy = self.bad + 1, False
         else:
             self.bad, self.healthy = 0, True
+            self.losses.append(loss)
+            if grad_norm is not None:
+                self.gns.append(grad_norm)
         return self.bad >= self.patience

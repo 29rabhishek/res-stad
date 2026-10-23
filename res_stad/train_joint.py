@@ -288,10 +288,11 @@ def fit(a, dev, log, stage, out, model, params, ds, tl, train_step, validate, wd
                          f" | lr {lr:.2e} | {nwin / max(now - t_win, 1e-9):.2f} it/s" +
                          (f" | gpu {mem['gpu_mem_gb']:.1f} GB" if mem else ""))
                 win, nwin, t_win = {}, 0, now
-                if mon is not None and mon.update(gstep, vals["loss"]):
-                    log.warn(f"DIVERGED: loss {vals['loss']:.3f} stayed above {mon.ratio}x its best ({mon.ref:.3f}) for "
-                             f"{mon.patience} windows. Stopping; last.pt and the snapshots were NOT overwritten with this state.")
-                    log.metrics("diverged", gstep, loss=vals["loss"], reference=mon.ref)
+                if mon is not None and mon.update(gstep, vals["loss"], vals.get("grad_norm")):
+                    log.warn(f"DIVERGED: loss {vals['loss']:.3f} (median of healthy windows {mon.ref:.3f}), grad norm "
+                             f"{vals.get('grad_norm', float('nan')):.3g}: {mon.patience} bad windows in a row. Stopping; "
+                             f"last.pt and the snapshots were NOT overwritten with this state.")
+                    log.metrics("diverged", gstep, loss=vals["loss"], reference=mon.ref, grad_norm=vals.get("grad_norm", 0.0))
                     log.close()
                     sys.exit(3)
             healthy = mon is None or mon.healthy
@@ -429,7 +430,7 @@ def measure_scale(model, dl, dev, n=8):
 
 
 @torch.no_grad()
-def evaluate(model, dl, dev, a, cap=0, baselines=("idw",), steps=None):
+def evaluate(model, dl, dev, a, cap=0, baselines=("idw",), steps=None, stride=1):
     """Per-dataset PCC / NMSE of the model and of classical baselines on unobserved, recorded channels.
     baselines: any of 'idw', 'nearest', 'spline'.  cap = batches per dataset (0 = all).
     Sampling noise is seeded, so repeated calls agree."""
@@ -438,7 +439,9 @@ def evaluate(model, dl, dev, a, cap=0, baselines=("idw",), steps=None):
     acc, cnt = {}, {}
     names = dl.dataset.datasets
     with seeded(dev, a.val_seed):
-        for b in dl:
+        for bi, b in enumerate(dl):
+            if stride > 1 and bi % stride:                # every stride-th batch: files are in subject order, so this spans all subjects
+                continue
             d = names[int(b["dataset_id"][0])]
             if cap and cnt.get(d, 0) >= cap:
                 if all(cnt.get(x, 0) >= cap for x in names):
@@ -611,7 +614,9 @@ def run_mae_eval(a, dev):
     def run(ratio, ceiling):
         _, dl = loaders(a, a.split, (ratio,), shuffle=False)
         names, cnt, acc = dl.dataset.datasets, {}, {}
-        for b in dl:
+        for bi, b in enumerate(dl):
+            if a.eval_stride > 1 and bi % a.eval_stride:
+                continue
             d = names[int(b["dataset_id"][0])]
             if cap and cnt.get(d, 0) >= cap:
                 if all(cnt.get(x, 0) >= cap for x in names):
@@ -676,7 +681,7 @@ def run_eval(a, dev):
     model.load_state_dict(ck["model"]); model.to(dev)
     res = {}
     for r, dl in val_loaders(a, a.split, a.ratios).items():     # one loader per ratio (a deterministic pass uses ONE ratio)
-        res[f"x{r}"] = evaluate(model, dl, dev, a, a.max_eval_batches, baselines=tuple(a.baselines))
+        res[f"x{r}"] = evaluate(model, dl, dev, a, a.max_eval_batches, baselines=tuple(a.baselines), stride=a.eval_stride)
     print_eval_table(res)
     if a.out:
         Path(a.out).write_text(json.dumps(res, indent=1))
@@ -718,6 +723,7 @@ def main():
     p.add_argument("--n_samples", type=int, default=1)
     p.add_argument("--max_steps", type=int, default=0, help="smoke tests: batches per epoch")
     p.add_argument("--max_eval_batches", type=int, default=0, help="batches PER DATASET in `eval` (0 = all)")
+    p.add_argument("--eval_stride", type=int, default=1, help="`eval`/`mae_eval`: score only every Nth batch (spans all subjects; 5 = a fifth of the data)")
     p.add_argument("--baselines", nargs="+", default=["nearest", "idw", "spline"], choices=["nearest", "idw", "spline"],
                    help="classical baselines scored next to the model in `eval` (training validation always uses idw only)")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -731,7 +737,7 @@ def main():
     g.add_argument("--snapshot_steps", type=int, default=None, help="write a rolling model snapshot every N steps (stad default 5000, mae off)")
     g.add_argument("--keep_snapshots", type=int, default=4)
     g.add_argument("--diverge_warmup", type=int, default=300, help="steps before the divergence monitor starts judging")
-    g.add_argument("--diverge_ratio", type=float, default=None, help="stop if the loss stays above this x its best (stad default 1.8, mae off)")
+    g.add_argument("--diverge_ratio", type=float, default=None, help="stop if the loss stays above this x the median healthy loss, or the grad norm 6x its median (stad default 2.0, mae off)")
     g.add_argument("--val_steps", type=int, default=10, help="DDIM steps for STAD validation during training (eval uses --steps)")
     g.add_argument("--val_seed", type=int, default=1234, help="fixed masks / sampling noise for validation")
     g.add_argument("--val_batches", type=int, default=None,
@@ -754,7 +760,7 @@ def main():
     a.ema = (0.999 if stad else 0.0) if a.ema is None else a.ema
     a.spike_factor = (10.0 if stad else 0.0) if a.spike_factor is None else a.spike_factor
     a.snapshot_steps = (5000 if stad else 0) if a.snapshot_steps is None else a.snapshot_steps
-    a.diverge_ratio = (1.8 if stad else 0.0) if a.diverge_ratio is None else a.diverge_ratio
+    a.diverge_ratio = (2.0 if stad else 0.0) if a.diverge_ratio is None else a.diverge_ratio
     dev = torch.device(a.device)
     {"mae": run_mae, "stad": run_stad, "eval": run_eval, "mae_eval": run_mae_eval}[a.stage](a, dev)
 
